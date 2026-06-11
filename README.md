@@ -6,7 +6,7 @@ Code accompanying the paper:
 > R. Leburu, L. Nurbekyan, and L. Ruthotto
 > [arXiv:2601.08594](https://arxiv.org/abs/2601.08594)
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/EmoryMLIP/AdjointSDE/blob/minimal-release/tutorial_figures.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/EmoryMLIP/2026-DifferentiatingSDEPrimer/blob/main/tutorial_figures.ipynb)
 
 ## Overview
 
@@ -85,13 +85,23 @@ The `tutorial_figures.ipynb` notebook generates all three figures from the paper
 2. **Figure 2**: Comparison of discrete (correct) vs naive (incorrect) adjoint for CEV
 3. **Figure 3**: Ito-Stratonovich equivalence demonstration
 
+**Note on fidelity:** by default the notebook runs with *reduced* parameters
+(fewer Monte Carlo paths and coarser time steps) so it completes in a few
+minutes on a laptop or on Colab. The published figures use $10^5$ paths and
+$\Delta t = 10^{-3}$. To regenerate them at full fidelity, set
+`PAPER_QUALITY = True` in the setup cell of the notebook (runtime: a few
+minutes on a laptop). Reduced-fidelity figures are saved with a `_preview`
+suffix so they cannot be mistaken for the published ones.
+
 ## Citation
 
 ```bibtex
-@article{leburu2025sde,
+@article{leburu2026sde,
   title={Differentiating through Stochastic Differential Equations: A Primer},
-  author={Leburu, R. and Nurbekyan, L. and Ruthotto, L.},
+  author={Leburu, Rishi and Nurbekyan, Levon and Ruthotto, Lars},
   journal={arXiv preprint arXiv:2601.08594},
+  eprint={2601.08594},
+  archivePrefix={arXiv},
   year={2026}
 }
 ```

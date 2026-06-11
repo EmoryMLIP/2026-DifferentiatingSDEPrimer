@@ -101,6 +101,23 @@ class TestCEV:
         empirical_var = dW.var().item()
         assert abs(empirical_var - dt.item()) < 0.01
 
+    def test_sample_brownian_seed_is_reproducible_and_local(self, bs_params, dtype):
+        """Seeded sampling is reproducible and does not touch the global RNG."""
+        sde = CEV(**bs_params)
+        t = torch.linspace(0, 1, 11, dtype=dtype)
+
+        dW1 = sde.sample_brownian(t, 5, seed=7)
+        dW2 = sde.sample_brownian(t, 5, seed=7)
+        torch.testing.assert_close(dW1, dW2)
+
+        # Global RNG state must be unaffected by the seeded call
+        torch.manual_seed(0)
+        before = torch.randn(3)
+        torch.manual_seed(0)
+        sde.sample_brownian(t, 5, seed=7)
+        after = torch.randn(3)
+        torch.testing.assert_close(before, after)
+
 
 # =============================================================================
 # EULER-MARUYAMA TESTS
@@ -134,17 +151,24 @@ class TestEulerMaruyama:
         X = em.forward(x0, t, dW)
         torch.testing.assert_close(X[:, 0, :], x0)
 
-    def test_discrete_adjoint_matches_autograd(self, bs_params, option_params, dtype):
-        """Discrete adjoint matches PyTorch autograd."""
+    @pytest.mark.parametrize("beta", [1.0, 1.33])
+    def test_discrete_adjoint_matches_autograd(self, option_params, dtype, beta):
+        """Discrete adjoint matches PyTorch autograd to machine precision.
+
+        The discrete adjoint is the exact transpose of the linearized forward
+        scheme, so it must agree with reverse-mode autograd up to float64
+        roundoff (NOT just within Monte Carlo noise). A loose tolerance here
+        would not catch endpoint-evaluation bugs.
+        """
         torch.manual_seed(42)
 
-        sde = CEV(**bs_params)
+        sde = CEV(r=0.05, sigma=0.2, beta=beta, T=1.0)
         em = EulerMaruyama(sde)
 
         n_paths, n_steps = 100, 50
         S0, K = option_params['S0'], option_params['K']
 
-        t = torch.linspace(0, bs_params['T'], n_steps + 1, dtype=dtype)
+        t = torch.linspace(0, sde.T, n_steps + 1, dtype=dtype)
         dW = sde.sample_brownian(t, n_paths)
 
         # Autograd
@@ -163,8 +187,7 @@ class TestEulerMaruyama:
         rho = em.compute_discrete_adjoint(X, t, p_N, dW)
         adjoint_delta = rho[:, 0, 0].mean().item()
 
-        # Should match within Monte Carlo noise
-        assert abs(autograd_delta - adjoint_delta) < 0.05
+        assert abs(autograd_delta - adjoint_delta) < 1e-10
 
 
 # =============================================================================
@@ -217,6 +240,52 @@ class TestHeunMethod:
         adjoint_delta = rho[:, 0, 0].mean().item()
 
         assert abs(autograd_delta - adjoint_delta) < 0.05
+
+
+# =============================================================================
+# NAIVE ADJOINT TESTS (the paper's central claim)
+# =============================================================================
+
+class TestNaiveAdjoint:
+    """Tests contrasting the naive (right-point) and discrete (left-point) adjoints.
+
+    Paper Section 3.2: for state-independent diffusion Jacobians the two
+    coincide; for state-dependent diffusion (CEV with beta != 1) the naive
+    adjoint is biased.
+    """
+
+    def _run_both_adjoints(self, beta, dtype, n_paths=2000, n_steps=100):
+        torch.manual_seed(42)
+        sde = CEV(r=0.05, sigma=0.2, beta=beta, T=1.0)
+        em = EulerMaruyama(sde)
+
+        t = torch.linspace(0, sde.T, n_steps + 1, dtype=dtype)
+        x0 = torch.full((n_paths, 1), 100.0, dtype=dtype)
+        dW = sde.sample_brownian(t, n_paths)
+
+        X = em.forward(x0, t, dW)
+        p_N = (X[:, -1, 0] > 110.0).to(dtype).unsqueeze(-1)
+        rho_discrete = em.compute_discrete_adjoint(X, t, p_N, dW)
+        rho_naive = em.compute_naive_adjoint(X, t, p_N, dW)
+        return rho_discrete[:, 0, 0], rho_naive[:, 0, 0]
+
+    def test_naive_equals_discrete_for_black_scholes(self, dtype):
+        """For beta=1, df/dx and dg/dx are state-independent, so left-point
+        and right-point evaluation give IDENTICAL pathwise gradients."""
+        grads_discrete, grads_naive = self._run_both_adjoints(beta=1.0, dtype=dtype)
+        torch.testing.assert_close(grads_discrete, grads_naive,
+                                   atol=1e-12, rtol=1e-12)
+
+    def test_naive_is_biased_for_cev(self, dtype):
+        """For beta != 1, the naive adjoint overestimates the mean gradient.
+
+        The paper reports the naive mean to be roughly twice the true value
+        for beta = 1.33 (Section 3.2); here we assert a clear systematic bias.
+        """
+        grads_discrete, grads_naive = self._run_both_adjoints(beta=1.33, dtype=dtype)
+        mean_discrete = grads_discrete.mean().item()
+        mean_naive = grads_naive.mean().item()
+        assert mean_naive > 1.5 * mean_discrete
 
 
 # =============================================================================
@@ -408,9 +477,12 @@ class TestEquivalence:
 
         # Both should be positive and in a reasonable range
         assert mean_ito > 0 and mean_heun > 0
-        # Both should give similar results (within 50% as this is a weak test)
+        # The schemes discretize the same SDE, so the means must agree up to
+        # discretization and Monte Carlo error. Measured rel_diff at this
+        # configuration is ~1.5%; 5% gives headroom while still failing if
+        # the drift correction is wrong or an endpoint regression occurs.
         rel_diff = abs(mean_ito - mean_heun) / max(abs(mean_ito), abs(mean_heun))
-        assert rel_diff < 0.5  # Loose tolerance: discretization differs
+        assert rel_diff < 0.05
 
 
 # =============================================================================

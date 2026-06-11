@@ -2,3 +2,5 @@ torch>=1.13.0
 numpy>=1.21.0
 matplotlib>=3.5.0
 scipy>=1.7.0
+pytest>=6.0
+notebook>=6.4

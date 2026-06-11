@@ -17,9 +17,9 @@ Key Classes:
     HeunMethod: Stratonovich predictor-corrector scheme
 
 References:
-    [1] Paper Section 2.1: Discrete adjoint for Ito SDEs (Euler-Maruyama)
-    [2] Paper Section 3.3: Discretized adjoint for Stratonovich SDEs (Heun, optimize-discretize)
-    [3] Paper Section 4.3: Ito-Stratonovich drift correction
+    [1] Section 2.2: discrete adjoint for Ito SDEs (Euler-Maruyama)
+    [2] Section 3.3: discretized adjoint for Stratonovich SDEs (Heun)
+    [3] Section 3.4: Ito-Stratonovich drift correction
 """
 
 import torch
@@ -37,7 +37,8 @@ class CEV:
 
     When beta = 1, this reduces to the Black-Scholes model (geometric Brownian motion).
     When beta != 1, the diffusion Jacobian dg/dS = beta * sigma * S^(beta-1) is state-dependent,
-    which demonstrates the importance of proper adjoint discretization (Paper Section 3.1).
+    which demonstrates the importance of proper adjoint discretization
+    (Paper Section 3.2).
 
     Parameters:
         r: Risk-free rate (drift coefficient)
@@ -46,7 +47,8 @@ class CEV:
         T: Terminal time
         sde_interpretation: 'ito' or 'stratonovich' (how drift f is specified)
 
-    Paper Reference: Section 2.3 (CEV model), Section 3.1 (naive vs discrete adjoint)
+    Paper Reference: Section 2.4 (Black-Scholes example, beta = 1) and
+    Section 3.2 (CEV model)
     """
 
     def __init__(
@@ -68,7 +70,7 @@ class CEV:
     def f(self, t: float, x: torch.Tensor) -> torch.Tensor:
         """Drift coefficient: f(t, x) = r * x
 
-        Paper notation: f(s, X(s)) in Eq. (2.1)
+        Paper notation: f(s, X(s)) in the Ito SDE, Eq. (2.2)
         """
         return self.r * x
 
@@ -77,18 +79,29 @@ class CEV:
 
         Returns shape (..., dim, noise_dim) = (..., 1, 1)
 
-        Paper notation: g(s, X(s)) in Eq. (2.1)
+        Paper notation: g(s, X(s)) in the Ito SDE, Eq. (2.2)
+
+        Implementation note: we compute sigma * (|x| + 1e-12)^beta rather than
+        sigma * x^beta so that fractional powers remain defined if a discrete
+        path crosses zero (Euler-Maruyama iterates are not sign-preserving).
+        This regularization differs from the paper's model for x <= 0; for the
+        paper's parameters (S0 = 100, sigma = 0.2, T = 1) paths stay positive
+        with overwhelming probability, so the figures are unaffected. The
+        adjoint routines differentiate this regularized g, keeping gradients
+        consistent with the forward pass.
         """
-        # Compute sigma * x^beta with numerical stability
         result = self.sigma * torch.pow(x.abs() + 1e-12, self.beta)
         return result.unsqueeze(-1)  # Add noise_dim
 
     def gvjp(self, t: float, x: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
         """Vector-Jacobian product: v^T * (dg/dx)
 
-        For Stratonovich correction: computes sum_j v[j] * dg[j]/dx
+        Note: this implementation targets the scalar case dim = noise_dim = 1
+        used throughout the paper's examples. For multi-dimensional noise, the
+        correction would require the component-wise sum over noise channels.
 
-        Paper Reference: Used in Ito-Stratonovich correction (Section 4.3)
+        Paper Reference: used in the Ito-Stratonovich correction
+        (Section 3.4, Eq. (3.9))
         """
         x_orig_requires_grad = x.requires_grad
         if not x_orig_requires_grad:
@@ -108,10 +121,6 @@ class CEV:
         if vjp is None:
             vjp = torch.zeros_like(x)
 
-        # Maintain gradient connection
-        if x_orig_requires_grad:
-            vjp = vjp + 0 * x
-
         return vjp
 
     def drift(self, t: float, x: torch.Tensor,
@@ -121,7 +130,7 @@ class CEV:
         Automatically applies Ito-Stratonovich correction when SDE specification
         and solver interpretation differ.
 
-        Correction formula (Paper Eq. 4.1):
+        Correction formula (Paper Eq. (3.9)):
             f_Stratonovich = f_Ito - (1/2) * g * dg/dx
             f_Ito = f_Stratonovich + (1/2) * g * dg/dx
         """
@@ -143,13 +152,19 @@ class CEV:
         """Sample Brownian motion increments.
 
         Returns: dW of shape (n_paths, n_steps, noise_dim) where dW ~ N(0, dt)
+
+        If seed is given, a local torch.Generator is used so the global RNG
+        state is left untouched.
         """
+        generator = None
         if seed is not None:
-            torch.manual_seed(seed)
+            generator = torch.Generator(device=t.device)
+            generator.manual_seed(seed)
 
         n_steps = len(t) - 1
         dt = torch.diff(t)
-        dW = torch.randn(n_paths, n_steps, self.noise_dim, dtype=t.dtype, device=t.device)
+        dW = torch.randn(n_paths, n_steps, self.noise_dim, dtype=t.dtype,
+                         device=t.device, generator=generator)
         dW *= torch.sqrt(dt).unsqueeze(-1).unsqueeze(0)
         return dW
 
@@ -164,7 +179,8 @@ def black_scholes_delta(S0: float, K: float, T: float, r: float, sigma: float) -
     Delta = N(d1) where:
         d1 = (ln(S0/K) + (r + sigma^2/2)*T) / (sigma * sqrt(T))
 
-    Paper Reference: Table 1 (Greeks), Figure 1 (convergence to analytical Delta)
+    Paper Reference: Section 2.4; Table 1 (Greeks), Figure 1 (convergence
+    to analytical Delta)
     """
     sqrt_T = np.sqrt(T)
     d1 = (np.log(S0 / K) + (r + 0.5 * sigma**2) * T) / (sigma * sqrt_T)
@@ -179,10 +195,10 @@ def black_scholes_delta(S0: float, K: float, T: float, r: float, sigma: float) -
 class EulerMaruyama:
     """Euler-Maruyama integrator for Ito SDEs.
 
-    Discretization (Paper Eq. 2.2):
+    Discretization (Paper Eq. (2.3)):
         X_{n+1} = X_n + dt * f(t_n, X_n) + g(t_n, X_n) * dW_n
 
-    Discrete Adjoint (Paper Summary Box, Section 2.1):
+    Discrete Adjoint (Paper Eq. (2.7); Summary Box in Section 2.2):
         p_n = [I + dt * (df/dx)^T + dW_n^T * (dg/dx)^T] * p_{n+1}
 
     Key insight: The discrete adjoint uses LEFT-POINT evaluation (at t_n, X_n),
@@ -230,7 +246,7 @@ class EulerMaruyama:
                                   L: Optional[Callable] = None) -> torch.Tensor:
         """Compute discrete adjoint using LEFT-POINT evaluation (correct for Ito).
 
-        Paper Reference: Summary Box in Section 2.1
+        Paper Reference: Eq. (2.7) and the Summary Box in Section 2.2
 
         Adjoint recursion:
             p_n = [I + dt*(df/dx)^T + dW_n^T*(dg/dx)^T] * p_{n+1}
@@ -276,7 +292,7 @@ class EulerMaruyama:
                                L: Optional[Callable] = None) -> torch.Tensor:
         """Compute naive adjoint using RIGHT-POINT evaluation (INCORRECT for Ito).
 
-        Paper Reference: Section 3.1 (A Naive Attempt at Optimize-Discretize)
+        Paper Reference: Section 3.2
 
         This method evaluates Jacobians at (t_{n+1}, X_{n+1}) instead of (t_n, X_n),
         which introduces bias for SDEs with state-dependent diffusion (beta != 1).
@@ -312,7 +328,11 @@ class EulerMaruyama:
 
     def _vjp_diffusion(self, g: torch.Tensor, x: torch.Tensor,
                        v: torch.Tensor, dW_n: torch.Tensor) -> torch.Tensor:
-        """Compute dW-weighted VJP: sum_j dW_n[j] * (dg[:, j]/dx)^T @ v"""
+        """Compute dW-weighted VJP: dW_n * (dg/dx)^T @ v (scalar noise only).
+
+        Note: hardcoded to noise_dim = 1 (selects g[..., 0]); a general
+        implementation would sum the weighted VJPs over noise channels.
+        """
         return dW_n.squeeze(-1).unsqueeze(-1) * self._vjp(g[..., 0], x, v)
 
 
@@ -323,13 +343,13 @@ class EulerMaruyama:
 class HeunMethod:
     """Heun's method for Stratonovich SDEs.
 
-    Predictor-corrector scheme (Paper Section 2.3):
+    Predictor-corrector scheme (Paper Section 2.5):
         Predictor: X_tilde = X_n + dt * f_n + g_n * dW_n
         Corrector: X_{n+1} = X_n + (dt/2) * (f_n + f_tilde) + (1/2) * (g_n + g_tilde) * dW_n
 
     This is a trapezoidal scheme that converges to the Stratonovich SDE.
 
-    Paper Reference: Summary Box in Section 2.3
+    Paper Reference: Summary Box in Section 2.5; discrete adjoint in Eq. (2.17)
     """
 
     def __init__(self, sde: CEV):
@@ -391,7 +411,7 @@ class HeunMethod:
         3. Left-point VJPs at (t_n, X_n)
         4. Midpoint aggregation
 
-        Paper Reference: Section 3.3
+        Paper Reference: Section 3.3 (continuous Stratonovich adjoint, Eq. (3.8))
         """
         n_steps = len(t) - 1
         rho = torch.zeros_like(X)
@@ -462,7 +482,7 @@ def stratonovich_drift_correction(sde: CEV, t: float, x: torch.Tensor) -> torch.
         correction = (1/2) * sigma * x^beta * beta * sigma * x^(beta-1)
                    = (1/2) * beta * sigma^2 * x^(2*beta - 1)
 
-    Paper Reference: Section 4.3, Eq. (4.1)
+    Paper Reference: Section 3.4, Eq. (3.9)
     """
     g_val = sde.g(t, x)
     g_dg_dx = sde.gvjp(t, x, v=g_val)
